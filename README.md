@@ -68,8 +68,16 @@ read it without starting a process.
 
 ## Install
 
+Arch Linux: [rivernify](https://aur.archlinux.org/packages/rivernify) in the
+AUR (`packaging/arch/PKGBUILD`). Fedora: `packaging/fedora/rivernify.spec`.
+The [dotfiles of rivermonad](https://github.com/prietus/rivermonad/tree/main/examples/dotfiles)
+come with it set up, and so do rivermonad's scripts that build the whole
+desktop on Fedora and Ubuntu. By hand:
+
+    pacman -S python-gobject python-cairo gtk4 gtk4-layer-shell
+    git clone https://github.com/prietus/rivernify ~/rivernify
     ln -s ~/rivernify/rivernify ~/.local/bin/rivernify
-    mkdir -p ~/.config/rivernify && cp examples/config.json ~/.config/rivernify/
+    mkdir -p ~/.config/rivernify && cp ~/rivernify/examples/config.json ~/.config/rivernify/
 
 `rivermonad.hs`: start it, and let river-fx blur behind the cards:
 
