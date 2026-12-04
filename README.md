@@ -4,6 +4,8 @@ Notifications and a notification centre for [river](https://codeberg.org/river/r
 + rivermonad, in the family of docklet, locklet, spacelet, waymobar and bgmonad.
 One Python file; needs `python-gobject`, GTK 4 and `gtk4-layer-shell`.
 
+![Banners arrive and leave, the centre opens as a pile and spreads into a list, the accent changes on the fly, and everything is cleared](docs/demo.webp)
+
 A notification arrives as a banner in the corner and then stays in the
 centre, which shows them as a pile:
 
