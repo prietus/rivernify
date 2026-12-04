@@ -1,0 +1,1931 @@
+#!/usr/bin/env python3
+"""rivernify: notifications and a notification centre for river + rivermonad,
+in the family of docklet, locklet, spacelet, waymobar and bgmonad.
+
+  rivernify              start it (it stays running; it is the notification
+                         daemon, in place of mako or swaync)
+  rivernify toggle       open the notification centre, or close it (for the
+                         clock of the bar, a key or a hot corner)
+  rivernify open | close
+  rivernify expand       open it with the pile already spread
+  rivernify clear        dismiss every notification
+  rivernify dnd [on|off|toggle]   "do not disturb": no banners, they only
+                         go to the centre (critical ones still show)
+  rivernify status       {"dnd": false, "count": 3, "unseen": 1, "open": false, "wm": true,
+                          "workspaces": {"web": 2}}
+                         (also kept in $XDG_RUNTIME_DIR/rivernify.status, for bars)
+  rivernify test         a few sample notifications, to try a theme
+  rivernify reload | quit
+  rivernify --help
+
+A notification arrives as a banner in the corner of the screen and then
+stays in the centre. The centre shows them as a pile:
+
+  click the pile     it spreads into a list ("show less" piles it up again)
+  click one          runs its action, if it has one (the application
+                     usually comes to the front), and it is gone
+  drag one sideways  towards the edge of the screen: dismisses it
+  right click        dismisses it too
+  click outside      closes the centre
+
+With rivermonad (through its IPC socket; without it the rest works alike):
+
+  a click goes to the window of the application, on whatever workspace it
+  is, minimised or not, besides running the action
+  focusing the window of an application dismisses its notifications
+  no banner from the application you are looking at
+  no banners over a full screen window: they come when it ends
+  banners and the centre are on the output that has the focus
+  a card says on which workspace the window of its application is, and
+  the status lists the workspaces with notifications, for a bar to mark
+  (critical notifications are never held back nor dismissed for you)
+
+Everything that moves is a spring: banners slide in, the pile spreads, a
+dragged card snaps back or flies away.
+
+Settings: ~/.config/rivernify/config.json, read again whenever it changes:
+the accent ("accent", which `theme` rewrites), colours, corner radius,
+shadow, glow, opacity, sizes, timeouts and the animation.
+~/.config/rivernify/style.css is loaded after the built-in style (GTK CSS)
+to restyle anything else; it is read again when it changes too.
+
+The blur behind the cards is the compositor's (river-fx), by namespace, in
+rivermonad.hs:   (layerEffects "rivernify") { leBlur = 1 }
+river blurs behind everything a window paints, shadows included, so the
+shadows and the glow are painted on a window of their own under the cards
+("rivernify-shadow"): they come from config.json, not from the CSS.
+
+Needs python-gobject, GTK 4 and gtk4-layer-shell.
+"""
+import json
+import math
+import os
+import re
+import socket
+import sys
+import time
+import warnings
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCKET = os.path.join(RUNTIME, "rivernify.sock")
+STATUS = os.path.join(RUNTIME, "rivernify.status")
+COMMANDS = ("toggle", "open", "close", "expand", "clear", "dnd", "status", "test", "reload", "quit")
+
+
+def client(words):
+    """Send a command to the running rivernify; False if there is none."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3)
+            s.connect(SOCKET)
+            s.sendall((" ".join(words) + "\n").encode())
+            answer = s.makefile().read().strip()
+    except OSError:
+        return False
+    if answer:
+        print(answer)
+    return True
+
+
+# The commands only need the socket: answer before loading GTK.
+if __name__ == "__main__" and len(sys.argv) > 1:
+    if sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0)
+    if sys.argv[1] not in COMMANDS:
+        sys.exit("rivernify: unknown command %s (see rivernify --help)" % sys.argv[1])
+    if not client(sys.argv[1:]):
+        sys.exit("rivernify: it is not running")
+    sys.exit(0)
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+# gtk4-layer-shell has to be loaded before libwayland-client (which gi pulls
+# in), or the windows come up as ordinary ones.
+from ctypes import CDLL  # noqa: E402
+
+try:
+    CDLL("libgtk4-layer-shell.so.0")
+except OSError:
+    CDLL("libgtk4-layer-shell.so")
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
+from gi.repository import Gtk4LayerShell as Layer  # noqa: E402
+
+HOME_CONFIG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+CONFIG_DIR = os.path.join(HOME_CONFIG, "rivernify")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+STYLE_FILE = os.path.join(CONFIG_DIR, "style.css")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "rivernify")
+HISTORY_FILE = os.path.join(STATE_DIR, "history.json")
+IMAGES = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "rivernify")
+
+DEFAULTS = {
+    # ---- colours
+    "accent": "#89b4fa",        # `theme <accent>` rewrites this one
+    "colors": {                 # Catppuccin Mocha; any of them can be replaced
+        "background": "#1e1e2e",    # the cards
+        "text": "#cdd6f4",          # the summary
+        "dim": "#a6adc8",           # the body
+        "faint": "#6c7086",         # application and time
+        "hover": "#313244",         # buttons under the pointer
+        "line": "#45475a",          # buttons
+        "critical": "#f38ba8",      # urgent notifications
+    },
+    # ---- the look of a card
+    "font": "Inter",
+    "font_size": 10,            # pt
+    "width": 380,               # logical pixels
+    "radius": 16,               # rounded corners
+    "opacity": 0.82,            # of the background: less lets the blur through
+    "border": 1,                # px; 0 = none
+    "shadow": 22,               # how far the shadow spreads, px; 0 = none
+    "shadow_opacity": 0.45,
+    "glow": 16,                 # a halo in the accent colour: when a notification
+                                # arrives and under the pointer; 0 = none
+    "glow_opacity": 0.40,
+    "icon_size": 40,
+    "body_lines": 3,            # the rest of a long body is cut
+    # ---- where
+    "position": "top-right",    # or top-left
+    "margin": 8,                # to the edges of the screen (and the bar)
+    "gap": 8,                   # between cards
+    "dim": 0.20,                # how dark the rest of the screen gets under the centre
+    # ---- behaviour
+    "timeout": 5,               # seconds a banner stays; 0 = until you click it
+    "timeout_low": 4,
+    "timeout_critical": 0,
+    "max_banners": 4,           # at once
+    "history": 60,              # notifications kept in the centre
+    "pile": 3,                  # cards that show in the pile
+    # ---- with rivermonad
+    "focus_window": True,       # a click goes to the window of the application
+    "on_focus": "dismiss",      # focusing an application's window: "dismiss" its
+                                # notifications, mark them "seen", or "none"
+    "quiet_focused": True,      # no banner from the application you are looking at
+    "fullscreen": "hold",       # banners over a full screen window: "hold" them
+                                # until it ends, or "show" them
+    "output": "focused",        # where: the output that has the focus, one by name
+                                # ("DP-1"), or "" for the compositor to choose
+    "show_workspace": True,     # a card names the workspace of its application's window
+    # ---- motion
+    "animation": "slide",       # how cards come and go: slide, pop, drop or fade
+    "speed": 1.0,               # more = faster
+    "bounce": 0.22,             # 0 = none ... 0.6 = a lot
+}
+
+DBUS_NAME = "org.freedesktop.Notifications"
+DBUS_PATH = "/org/freedesktop/Notifications"
+DBUS_XML = """
+<node>
+  <interface name="org.freedesktop.Notifications">
+    <method name="Notify">
+      <arg type="s" direction="in" name="app_name"/>
+      <arg type="u" direction="in" name="replaces_id"/>
+      <arg type="s" direction="in" name="app_icon"/>
+      <arg type="s" direction="in" name="summary"/>
+      <arg type="s" direction="in" name="body"/>
+      <arg type="as" direction="in" name="actions"/>
+      <arg type="a{sv}" direction="in" name="hints"/>
+      <arg type="i" direction="in" name="expire_timeout"/>
+      <arg type="u" direction="out" name="id"/>
+    </method>
+    <method name="CloseNotification"><arg type="u" direction="in" name="id"/></method>
+    <method name="GetCapabilities"><arg type="as" direction="out" name="capabilities"/></method>
+    <method name="GetServerInformation">
+      <arg type="s" direction="out" name="name"/>
+      <arg type="s" direction="out" name="vendor"/>
+      <arg type="s" direction="out" name="version"/>
+      <arg type="s" direction="out" name="spec_version"/>
+    </method>
+    <signal name="NotificationClosed"><arg type="u" name="id"/><arg type="u" name="reason"/></signal>
+    <signal name="ActionInvoked"><arg type="u" name="id"/><arg type="s" name="action_key"/></signal>
+    <signal name="ActivationToken"><arg type="u" name="id"/><arg type="s" name="activation_token"/></signal>
+  </interface>
+</node>
+"""
+EXPIRED, DISMISSED, CLOSED = 1, 2, 3   # reasons of NotificationClosed
+
+V, H = Gtk.Orientation.VERTICAL, Gtk.Orientation.HORIZONTAL
+PAD = 56          # room in the window beside and under the cards, for shadows
+
+
+# ---------------------------------------------------------------- settings
+
+class Config:
+    def __init__(self):
+        self.load()
+
+    def load(self):
+        user = {}
+        try:
+            with open(CONFIG_FILE) as f:
+                user = json.load(f)
+            if not isinstance(user, dict):
+                raise ValueError("it is not an object")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            print("rivernify: %s: %s (using the defaults)" % (CONFIG_FILE, e), file=sys.stderr)
+            user = {}
+        v = dict(DEFAULTS)
+        v["colors"] = dict(DEFAULTS["colors"])
+        for key, default in DEFAULTS.items():
+            value = user.get(key)
+            if key == "colors":
+                if isinstance(value, dict):
+                    v["colors"].update({k: c for k, c in value.items() if k in v["colors"] and is_colour(c)})
+            elif key == "accent":
+                if is_colour(value):
+                    v[key] = value
+            elif isinstance(default, bool):
+                if isinstance(value, bool):
+                    v[key] = value
+            elif isinstance(default, str):
+                if isinstance(value, str) and (value or key == "output"):
+                    v[key] = value
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                v[key] = value
+        v["width"] = int(min(900, max(220, v["width"])))
+        v["margin"] = int(max(0, v["margin"]))
+        v["gap"] = int(max(0, v["gap"]))
+        v["pile"] = int(min(6, max(1, v["pile"])))
+        v["max_banners"] = int(max(1, v["max_banners"]))
+        v["history"] = int(max(1, v["history"]))
+        v["body_lines"] = int(max(1, v["body_lines"]))
+        v["icon_size"] = int(min(128, max(16, v["icon_size"])))
+        v["speed"] = min(4.0, max(0.25, float(v["speed"])))
+        v["bounce"] = min(0.8, max(0.0, float(v["bounce"])))
+        for k in ("opacity", "shadow_opacity", "glow_opacity", "dim"):
+            v[k] = min(1.0, max(0.0, float(v[k])))
+        if v["animation"] not in ("slide", "pop", "drop", "fade"):
+            v["animation"] = "slide"
+        if v["on_focus"] not in ("dismiss", "seen", "none"):
+            v["on_focus"] = "dismiss"
+        if v["fullscreen"] not in ("hold", "show"):
+            v["fullscreen"] = "hold"
+        if v["position"] not in ("top-right", "top-left"):
+            v["position"] = "top-right"
+        self.__dict__.update(v)
+
+    def css(self):
+        c = self.colors
+        return CSS % {
+            "accent": self.accent, "bg": c["background"], "fg": c["text"], "dim": c["dim"], "faint": c["faint"],
+            "hover": c["hover"], "line": c["line"], "critical": c["critical"],
+            "font": self.font.replace('"', ""), "size": self.font_size, "small": self.font_size * 0.82,
+            "radius": self.radius, "inner": max(0, self.radius - 6), "opacity": self.opacity,
+            "border": self.border,
+            "scrim": max(0.01, self.dim),
+        }
+
+
+def is_colour(s):
+    return isinstance(s, str) and re.fullmatch(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", s) is not None
+
+
+# The built-in style. The colours are GTK named colours, so style.css can
+# use them too: @rn_accent, @rn_bg, @rn_fg, @rn_dim, @rn_faint, @rn_hover,
+# @rn_line, @rn_critical. No box-shadow outside a card here: see Shadows.
+CSS = """
+@define-color rn_accent %(accent)s;
+@define-color rn_bg %(bg)s;
+@define-color rn_fg %(fg)s;
+@define-color rn_dim %(dim)s;
+@define-color rn_faint %(faint)s;
+@define-color rn_hover %(hover)s;
+@define-color rn_line %(line)s;
+@define-color rn_critical %(critical)s;
+
+window.rivernify, window.rivernify-shadow { background: none; }
+/* nearly nothing, but not nothing: a window that paints nothing at all
+   gets no pointer */
+window.rivernify-scrim { background-color: rgba(0, 0, 0, 0.01); transition: background-color 220ms ease-out; }
+window.rivernify-scrim.on { background-color: rgba(0, 0, 0, %(scrim).2f); }
+
+.rivernify, .rivernify label {
+  font-family: "%(font)s", sans-serif; font-size: %(size)spt; color: @rn_fg;
+}
+
+.rivernify .card {
+  background-color: alpha(@rn_bg, %(opacity).2f);
+  border: %(border)dpx solid alpha(@rn_fg, 0.10);
+  border-radius: %(radius)dpx;
+  box-shadow: inset 0 1px 0 alpha(white, 0.05);
+  padding: 12px 12px 12px 14px;
+  transition: border-color 220ms ease-out, background-color 220ms ease-out;
+}
+.rivernify .card:hover { border-color: alpha(@rn_accent, 0.55); }
+/* just arrived: the border lights up with the halo */
+.rivernify .card.fresh { animation: rn-fresh 1400ms ease-out; }
+@keyframes rn-fresh {
+  0%%   { border-color: @rn_accent; }
+  100%% { border-color: alpha(@rn_fg, 0.10); }
+}
+.rivernify .card.critical { border-color: alpha(@rn_critical, 0.65); }
+.rivernify .card.low .summary { color: @rn_dim; }
+/* the cards under the first one of the pile: only their shape */
+.rivernify .card > * { transition: opacity 180ms ease-out; }
+.rivernify .card.behind > * { opacity: 0; }
+.rivernify .card.behind { background-color: alpha(@rn_bg, %(opacity).2f); }
+
+.rivernify .card .app, .rivernify .card .time {
+  font-size: %(small).1fpt; font-weight: 600; color: @rn_faint; letter-spacing: 0.4px;
+}
+.rivernify .card .time {
+  font-weight: 500; font-feature-settings: "tnum"; min-width: 22px; min-height: 20px;
+  transition: opacity 150ms;
+}
+.rivernify .card:hover .time { opacity: 0; }
+.rivernify .card .workspace {
+  font-size: %(small).1fpt; font-weight: 600; color: @rn_accent;
+  background-color: alpha(@rn_accent, 0.14); border-radius: 999px; padding: 0 7px;
+}
+.rivernify .card .summary { font-weight: 700; }
+.rivernify .card .body { color: @rn_dim; }
+.rivernify .card .image { border-radius: %(inner)dpx; }
+
+.rivernify .card progressbar { margin-top: 6px; }
+.rivernify .card progressbar trough {
+  min-height: 4px; border-radius: 2px; background-color: alpha(@rn_fg, 0.12); border: none; box-shadow: none;
+}
+.rivernify .card progressbar progress {
+  min-height: 4px; border-radius: 2px; background-color: @rn_accent; background-image: none; border: none; box-shadow: none;
+}
+.rivernify .card.critical progressbar progress { background-color: @rn_critical; }
+
+.rivernify button {
+  background: none; background-color: alpha(@rn_fg, 0.08); color: @rn_fg;
+  border: none; box-shadow: none; outline: none; min-height: 0; min-width: 0;
+  border-radius: 999px; padding: 4px 12px;
+  transition: background-color 150ms, color 150ms, opacity 150ms;
+}
+.rivernify button label { font-size: %(small).1fpt; font-weight: 600; }
+.rivernify button:hover { background-color: alpha(@rn_accent, 0.28); }
+.rivernify button:active { background-color: alpha(@rn_accent, 0.45); }
+.rivernify .actions { margin-top: 8px; }
+/* the cross of a card: only with the pointer on the card */
+.rivernify .card button.close { padding: 2px; opacity: 0; }
+.rivernify .card:hover button.close { opacity: 1; }
+.rivernify .card button.close:hover { background-color: alpha(@rn_critical, 0.35); }
+
+/* the title of the centre and its buttons */
+.rivernify .header {
+  background-color: alpha(@rn_bg, %(opacity).2f);
+  border: %(border)dpx solid alpha(@rn_fg, 0.10);
+  border-radius: 999px;
+  padding: 5px 6px 5px 16px;
+}
+.rivernify .header .title { font-weight: 700; }
+.rivernify .header .count { color: @rn_faint; font-weight: 600; font-feature-settings: "tnum"; }
+.rivernify .header button { padding: 5px; }
+.rivernify .header button.text { padding: 4px 12px; }
+.rivernify .header button.on { background-color: alpha(@rn_accent, 0.85); color: @rn_bg; }
+.rivernify .header button.danger:hover { background-color: alpha(@rn_critical, 0.35); }
+"""
+
+
+# ---------------------------------------------------------------- notifications
+
+class Notification:
+    def __init__(self, nid):
+        self.id = nid
+        self.app = ""
+        self.summary = ""
+        self.body = ""
+        self.icon = ""          # an icon name or the path of a picture
+        self.image = ""         # a picture of our own, under IMAGES
+        self.desktop = ""
+        self.urgency = 1
+        self.actions = []       # [(key, label)]
+        self.time = time.time()
+        self.timeout = -1       # ms as the application asked: -1 = ours, 0 = never
+        self.value = None       # 0..100: a progress bar
+        self.transient = False  # never kept in the centre
+        self.resident = False   # stays after its action ran
+        self.tag = ""           # a newer one with the same tag takes its place
+        self.popup = False      # showing as a banner
+        self.unseen = False
+        self.timer = 0
+        self.held = False       # its banner waits for a full screen window to end
+        self.names = None       # what its application's windows may be called
+        self.item = None        # its card in the deck
+
+    FIELDS = ("id", "app", "summary", "body", "icon", "image", "desktop", "urgency", "actions", "time", "resident")
+
+    def to_json(self):
+        return {k: getattr(self, k) for k in self.FIELDS}
+
+    @classmethod
+    def from_json(cls, d):
+        n = cls(int(d["id"]))
+        for k in cls.FIELDS[1:]:
+            if k in d:
+                setattr(n, k, d[k])
+        n.actions = [(str(a[0]), str(a[1])) for a in n.actions if len(a) == 2]
+        return n
+
+
+def safe_markup(text):
+    """The body as Pango markup: the tags the specification allows that Pango
+    knows stay, pictures go, links keep their text; anything Pango cannot
+    read is shown as it came."""
+    text = text.strip()
+    if not text:
+        return ""
+    t = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    t = re.sub(r"<img\b[^>]*>", "", t, flags=re.I)
+    t = re.sub(r"</?a\b[^>]*>", "", t, flags=re.I)
+    try:
+        Pango.parse_markup(t, -1, "\0")
+        return t
+    except GLib.Error:
+        return GLib.markup_escape_text(text)
+
+
+def ago(t):
+    d = time.time() - t
+    if d < 60:
+        return "now"
+    if d < 3600:
+        return "%d min" % (d // 60)
+    if d < 86400:
+        return "%d h" % (d // 3600)
+    return time.strftime("%-d %b", time.localtime(t))
+
+
+def icon_button(names, css):
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    name = next((n for n in names if theme.has_icon(n)), names[-1])
+    b = Gtk.Button(child=Gtk.Image(icon_name=name, pixel_size=14), focusable=False, valign=Gtk.Align.CENTER)
+    b.add_css_class(css)
+    return b
+
+
+class Card(Gtk.Widget):
+    """A notification. The deck gives it any height (it grows and shrinks
+    while it moves); what does not fit is cut."""
+    __gtype_name__ = "RivernifyCard"
+
+    def __init__(self, app, n):
+        super().__init__()
+        self.app = app
+        self.n = n
+        self.content = None
+        self.time_label = None
+        self.workspace = None
+        self.set_overflow(Gtk.Overflow.HIDDEN)
+        self.add_css_class("card")
+        self.update()
+
+    def do_get_request_mode(self):
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, orientation, for_size):
+        if orientation == H or self.content is None:
+            return (0, 0, -1, -1)
+        nat = self.content.measure(V, for_size)[1]
+        return (0, nat, -1, -1)
+
+    def do_size_allocate(self, width, height, baseline):
+        if self.content is not None:
+            nat = self.content.measure(V, width)[1]
+            self.content.allocate(width, max(height, nat), -1, None)
+
+    def drop(self):
+        if self.content is not None:
+            self.content.unparent()
+            self.content = None
+        self.unparent()
+
+    def update(self):
+        n, cfg = self.n, self.app.cfg
+        if self.content is not None:
+            self.content.unparent()
+        for cls, on in (("critical", n.urgency >= 2), ("low", n.urgency <= 0)):
+            (self.add_css_class if on else self.remove_css_class)(cls)
+
+        row = Gtk.Box(orientation=H, spacing=12)
+        row.append(self.picture(cfg.icon_size))
+        col = Gtk.Box(orientation=V, spacing=2, hexpand=True)
+        row.append(col)
+
+        top = Gtk.Box(orientation=H, spacing=6)
+        app = Gtk.Label(label=self.app_name().upper()[:32], xalign=0)
+        app.add_css_class("app")
+        # the workspace of its window (see mark)
+        self.workspace = Gtk.Label(visible=False, valign=Gtk.Align.CENTER)
+        self.workspace.add_css_class("workspace")
+        self.time_label = Gtk.Label(label=ago(n.time), xalign=1)
+        self.time_label.add_css_class("time")
+        close = icon_button(["window-close-symbolic"], "close")
+        close.connect("clicked", lambda *_: self.app.dismiss(n))
+        # the time and, with the pointer on the card, the cross in its place
+        corner = Gtk.Overlay(child=self.time_label)
+        close.set_halign(Gtk.Align.END)
+        corner.add_overlay(close)
+        top.append(app)
+        top.append(self.workspace)
+        top.append(Gtk.Box(hexpand=True))
+        top.append(corner)
+        col.append(top)
+
+        if n.summary:
+            s = Gtk.Label(label=n.summary, xalign=0, wrap=True, lines=2, ellipsize=Pango.EllipsizeMode.END,
+                          wrap_mode=Pango.WrapMode.WORD_CHAR)
+            s.add_css_class("summary")
+            col.append(s)
+        body = safe_markup(n.body)
+        if body:
+            b = Gtk.Label(xalign=0, wrap=True, lines=cfg.body_lines, ellipsize=Pango.EllipsizeMode.END,
+                          wrap_mode=Pango.WrapMode.WORD_CHAR)
+            b.set_markup(body)
+            b.add_css_class("body")
+            col.append(b)
+        if n.value is not None:
+            col.append(Gtk.ProgressBar(fraction=min(1.0, max(0.0, n.value / 100))))
+        extra = [(k, label) for k, label in n.actions if k != "default" and label][:3]
+        if extra:
+            box = Gtk.Box(orientation=H, spacing=6)
+            box.add_css_class("actions")
+            for key, label in extra:
+                child = Gtk.Label(label=label, ellipsize=Pango.EllipsizeMode.END)
+                btn = Gtk.Button(child=child, focusable=False)
+                btn.connect("clicked", lambda _b, k=key: self.app.invoke(n, k))
+                box.append(btn)
+            col.append(box)
+
+        self.content = row
+        row.set_parent(self)
+        self.mark()
+        self.queue_resize()
+
+    def mark(self):
+        """A click does something: it has an action, or a window to go to."""
+        on = any(k == "default" for k, _ in self.n.actions) or self.app.window_of(self.n) is not None
+        if on != self.has_css_class("actionable"):
+            (self.add_css_class if on else self.remove_css_class)("actionable")
+            self.set_cursor(Gdk.Cursor.new_from_name("pointer") if on else None)
+        name = self.app.workspace_of(self.n) if self.app.cfg.show_workspace else None
+        if (name or "") != self.workspace.get_label() or bool(name) != self.workspace.get_visible():
+            self.workspace.set_label(name or "")
+            self.workspace.set_visible(bool(name))
+
+    def app_name(self):
+        n = self.n
+        if n.desktop:
+            try:
+                info = Gio.DesktopAppInfo.new(n.desktop + ".desktop")
+                if info is not None:
+                    return info.get_name()
+            except (TypeError, GLib.Error):
+                pass
+        return n.app or "Notification"
+
+    def picture(self, size):
+        """The picture of the notification; without one, the icon of the
+        application."""
+        n = self.n
+        for path in (n.image, n.icon):
+            if path.startswith("file://"):
+                path = GLib.filename_from_uri(path)[0]
+            if path.startswith("/") and os.path.isfile(path):
+                try:
+                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size * 2, size * 2, True)
+                    img = Gtk.Image.new_from_paintable(Gdk.Texture.new_for_pixbuf(pix))
+                    img.set_pixel_size(size)
+                    box = Gtk.Box(valign=Gtk.Align.START, overflow=Gtk.Overflow.HIDDEN)
+                    box.add_css_class("image")
+                    box.append(img)
+                    return box
+                except GLib.Error:
+                    pass
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        names = [n.icon, n.desktop, n.app.lower(), n.app.lower().replace(" ", "-")]
+        if n.desktop:
+            try:
+                info = Gio.DesktopAppInfo.new(n.desktop + ".desktop")
+                icon = info.get_icon() if info is not None else None
+                if icon is not None:
+                    img = Gtk.Image.new_from_gicon(icon)
+                    img.set_pixel_size(size)
+                    img.set_valign(Gtk.Align.START)
+                    return img
+            except (TypeError, GLib.Error):
+                pass
+        name = next((x for x in names if x and not x.startswith("/") and theme.has_icon(x)), None)
+        if name is None:
+            name = "dialog-warning-symbolic" if n.urgency >= 2 else "preferences-system-notifications-symbolic"
+            if not theme.has_icon(name):
+                name = "dialog-information-symbolic"
+        img = Gtk.Image(icon_name=name, pixel_size=size if not name.endswith("-symbolic") else size * 2 // 3)
+        img.set_size_request(size, size)
+        img.set_valign(Gtk.Align.START)
+        return img
+
+
+# ---------------------------------------------------------------- the deck
+
+class Item:
+    """A child of the deck with where it is, how fast it moves and where it
+    is going: x and y (px), height (px), scale and opacity."""
+
+    def __init__(self, widget, n=None):
+        self.w = widget
+        self.n = n
+        self.p = [0.0, 0.0, 0.0, 1.0]   # x, y, height, scale
+        self.v = [0.0, 0.0, 0.0, 0.0]
+        self.t = [0.0, 0.0, 0.0, 1.0]
+        self.o = 0.0
+        self.to = 0.0
+        self.delay = 0.0
+        self.nat = 0
+        self.placed = False     # False until the first layout: it starts hidden
+        self.leaving = False
+        self.held = False       # being dragged: x and opacity are the pointer's
+        self.rect = None        # where it rests, in the window
+        self.glow = 0.0         # its halo: 0 none, 1 as config.json says
+        self.glow_to = 0.0
+
+    def step(self, dt, k, c, ko):
+        """One step of the springs; False when it has arrived."""
+        if self.delay > 0:
+            self.delay -= dt
+            return True
+        busy = False
+        p, v, t = self.p, self.v, self.t
+        for i in range(4):
+            if self.held and i == 0:
+                continue
+            d = t[i] - p[i]
+            eps = 0.0008 if i == 3 else 0.3
+            if abs(d) < eps and abs(v[i]) < eps * 20:
+                p[i], v[i] = t[i], 0.0
+                continue
+            v[i] += (k * d - c * v[i]) * dt
+            p[i] += v[i] * dt
+            busy = True
+        if not self.held:
+            d = self.to - self.o
+            if abs(d) < 0.004:
+                self.o = self.to
+            else:
+                self.o += d * min(1.0, ko * dt)
+                busy = True
+        d = self.glow_to - self.glow
+        if abs(d) < 0.01:
+            self.glow = self.glow_to
+        else:
+            self.glow += d * min(1.0, (9.0 if d > 0 else 2.6) * dt)
+            busy = True
+        return busy
+
+
+class Shadows(Gtk.Widget):
+    """The shadow and the halo of every card, in a window under the cards'.
+    river blurs behind whatever a window paints: a shadow painted by the
+    cards' window would have a blurred stain under it."""
+    __gtype_name__ = "RivernifyShadows"
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+
+    def do_measure(self, orientation, for_size):
+        return self.app.deck.do_measure(orientation, for_size)
+
+    def do_snapshot(self, snapshot):
+        app, cfg = self.app, self.app.cfg
+        black = Gdk.RGBA(red=0, green=0, blue=0, alpha=1)
+        for it in app.deck.items():
+            if it.o <= 0.004:
+                continue
+            x, y, h, s = it.p
+            w = cfg.width * s
+            rect = Graphene.Rect().init(app.x0 + x + cfg.width * (1 - s) / 2, y, w, max(1.0, h * s))
+            radius = min(cfg.radius * s, rect.get_height() / 2) if it.n is not None or it is app.deck.empty \
+                else rect.get_height() / 2
+            shape = Gsk.RoundedRect()
+            shape.init_from_rect(rect, radius)
+            if cfg.shadow > 0:
+                black.alpha = cfg.shadow_opacity * it.o
+                snapshot.append_outset_shadow(shape, black, 0, max(1, cfg.shadow // 4), 0, cfg.shadow)
+            if cfg.glow > 0 and it.glow > 0.01:
+                colour = Gdk.RGBA()
+                critical = it.n is not None and it.n.urgency >= 2
+                colour.parse(cfg.colors["critical"] if critical else cfg.accent)
+                colour.alpha = min(1.0, cfg.glow_opacity * it.glow * it.o)
+                snapshot.append_outset_shadow(shape, colour, 0, 0, 1, cfg.glow * (0.6 + 0.4 * min(2.0, it.glow)))
+
+
+class Deck(Gtk.Widget):
+    """Every card, the banners and the centre alike: each one has a place
+    to be and gets there on a spring."""
+    __gtype_name__ = "RivernifyDeck"
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.cards = []         # Items, oldest first (the newest is drawn on top)
+        self.gone = []          # Items on their way out
+        self.open = False
+        self.expanded = False
+        self.scroll = 0.0
+        self.max_scroll = 0.0
+        self.height = 0
+        self.tick = 0
+        self.last = None
+        self.hover = False
+        self.under = None       # the card under the pointer
+        self.regions = None
+        self.add_css_class("rivernify")
+
+        self.header = Item(self.make_header())
+        self.header.w.set_parent(self)
+        self.empty = Item(self.make_empty())
+        self.empty.w.set_parent(self)
+
+        drag = Gtk.GestureDrag(button=0)
+        drag.connect("drag-begin", self.drag_begin)
+        drag.connect("drag-update", self.drag_update)
+        drag.connect("drag-end", self.drag_end)
+        self.add_controller(drag)
+        self.drag = None        # (item or None, button, [(time, dx)], dragging)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda _c, x, y: self.set_hover(True, x, y))
+        motion.connect("motion", lambda _c, x, y: self.set_hover(True, x, y))
+        motion.connect("leave", lambda *_: self.set_hover(False))
+        self.add_controller(motion)
+
+        wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
+        wheel.connect("scroll", self.on_scroll)
+        self.add_controller(wheel)
+
+    # ---- the fixed children
+
+    def make_header(self):
+        box = Gtk.Box(orientation=H, spacing=6)
+        box.add_css_class("header")
+        title = Gtk.Label(label="Notifications", xalign=0)
+        title.add_css_class("title")
+        self.count = Gtk.Label(xalign=0, hexpand=True)
+        self.count.add_css_class("count")
+        self.less = Gtk.Button(child=Gtk.Label(label="Show less"), focusable=False, valign=Gtk.Align.CENTER)
+        self.less.add_css_class("text")
+        self.less.connect("clicked", lambda *_: self.set_expanded(False))
+        self.dnd = icon_button(["notifications-disabled-symbolic", "audio-volume-muted-symbolic"], "dnd")
+        self.dnd.connect("clicked", lambda *_: self.app.set_dnd(not self.app.dnd))
+        clear = icon_button(["user-trash-symbolic", "edit-clear-all-symbolic", "window-close-symbolic"], "danger")
+        clear.connect("clicked", lambda *_: self.app.clear())
+        for w in (title, self.count, self.less, self.dnd, clear):
+            box.append(w)
+        return box
+
+    def make_empty(self):
+        box = Gtk.Box(orientation=H)
+        box.add_css_class("card")
+        box.add_css_class("empty")
+        label = Gtk.Label(label="No notifications", hexpand=True)
+        label.add_css_class("body")
+        box.append(label)
+        return box
+
+    def refresh_header(self):
+        count = len(self.cards)
+        self.count.set_label(str(count) if count else "")
+        self.less.set_visible(self.expanded and count > 1)
+        (self.dnd.add_css_class if self.app.dnd else self.dnd.remove_css_class)("on")
+
+    # ---- cards
+
+    def add(self, n):
+        item = Item(Card(self.app, n), n)
+        n.item = item
+        item.w.set_parent(self)
+        self.cards.append(item)
+        self.flash(item)
+        return item
+
+    def raise_(self, item):
+        """A notification that was replaced: on top again."""
+        if item in self.cards:
+            self.cards.remove(item)
+            self.cards.append(item)
+            item.w.insert_before(self, None)
+            self.flash(item)
+
+    def flash(self, item):
+        item.glow = 1.8
+        item.w.remove_css_class("fresh")
+        item.w.add_css_class("fresh")
+        GLib.timeout_add(1500, lambda: item.w.remove_css_class("fresh") and False)
+
+    def remove(self, item, fling=0.0, delay=0.0):
+        """Send it away; it is dropped when it has faded."""
+        if item not in self.cards:
+            return
+        self.cards.remove(item)
+        self.gone.append(item)
+        item.leaving, item.held, item.delay = True, False, delay
+        off = self.app.side * (self.app.cfg.width + PAD)
+        style = self.app.cfg.animation
+        if fling or style == "slide":
+            item.t[0] = off
+            item.v[0] = fling or item.v[0]
+        elif style == "pop":
+            item.t[3] = 0.8
+        elif style == "drop":
+            item.t[1] = item.p[1] - 40
+        item.to = 0.0
+        item.glow_to = 0.0
+        if item is self.under:
+            self.under = None
+        self.changed()
+
+    def changed(self):
+        self.refresh_header()
+        self.queue_allocate()
+        self.run()
+
+    # ---- where everything goes
+
+    def hidden(self, item, y):
+        """Out of sight, the way the animation says."""
+        off = self.app.side * (self.app.cfg.width + PAD)
+        style = self.app.cfg.animation
+        x, s = 0.0, 1.0
+        if style == "slide":
+            x = off
+        elif style == "pop":
+            s = 0.8
+        elif style == "drop":
+            y -= 40
+        return [x, y, float(item.nat), s], 0.0
+
+    def layout(self):
+        cfg = self.app.cfg
+        width, m, gap = cfg.width, cfg.margin, cfg.gap
+        newest = list(reversed(self.cards))
+        for it in newest + [self.header, self.empty]:
+            it.nat = it.w.measure(V, width)[1]
+            it.rect = None
+        places = {}             # item -> ([x, y, h, s], opacity)
+        behind = set()
+        y = float(m)
+        if self.open:
+            pile = not self.expanded and len(newest) > 1
+            total = self.header.nat + gap + (sum(it.nat + gap for it in newest) if newest else self.empty.nat)
+            self.max_scroll = 0.0 if pile else max(0.0, total + 2 * m - self.height)
+            self.scroll = min(self.max_scroll, max(0.0, self.scroll))
+            y -= self.scroll
+            places[self.header] = ([0.0, y, float(self.header.nat), 1.0], 1.0)
+            y += self.header.nat + gap
+            if newest:
+                places[self.empty] = ([0.0, y, float(self.empty.nat), 0.9], 0.0)
+            else:
+                places[self.empty] = ([0.0, y, float(self.empty.nat), 1.0], 1.0)
+            if pile:
+                h0 = float(newest[0].nat)
+                for i, it in enumerate(newest):
+                    k = min(i, cfg.pile - 1)
+                    s = 1.0 - 0.06 * k
+                    places[it] = ([0.0, y + h0 + 10 * k - h0 * s, h0, s], (1.0 - 0.14 * k) if i < cfg.pile else 0.0)
+                    if i:
+                        behind.add(it)
+                newest[0].rect = (0, y, width, h0 + 10 * (cfg.pile - 1))
+            else:
+                for it in newest:
+                    places[it] = ([0.0, y, float(it.nat), 1.0], 1.0)
+                    it.rect = (0, y, width, it.nat)
+                    y += it.nat + gap
+        else:
+            self.scroll = self.max_scroll = 0.0
+            places[self.header] = ([0.0, m - 24.0, float(self.header.nat), 1.0], 0.0)
+            places[self.empty] = ([0.0, float(m), float(self.empty.nat), 0.9], 0.0)
+            shown = 0
+            for it in newest:
+                if it.n.popup and shown < cfg.max_banners:
+                    places[it] = ([0.0, y, float(it.nat), 1.0], 1.0)
+                    it.rect = (0, y, width, it.nat)
+                    y += it.nat + gap
+                    shown += 1
+                else:
+                    places[it] = self.hidden(it, it.p[1] if it.placed else float(m))
+        for it, (target, opacity) in places.items():
+            if not it.placed:
+                # it comes from where a hidden one would be
+                it.placed = True
+                start, _ = self.hidden(it, target[1])
+                start[2] = target[2]
+                it.p, it.o = start, 0.0
+            if it.held:
+                target[0] = it.t[0]
+                opacity = it.to
+            it.t, it.to = target, opacity
+            if it.n is not None:
+                (it.w.add_css_class if it in behind else it.w.remove_css_class)("behind")
+                it.glow_to = 0.0 if it in behind or opacity <= 0 else \
+                    1.0 if it is self.under or it.n.urgency >= 2 else 0.0
+        self.update_regions()
+
+    def update_regions(self):
+        """The pointer only meets the window where there is a card: the rest
+        of the corner belongs to what is under it."""
+        x0 = self.app.x0
+        if self.open:
+            rects = "all"
+        else:
+            rects = tuple((int(x0 + r[0]), int(r[1]), int(r[2]), int(math.ceil(r[3])))
+                          for r in (it.rect for it in self.cards) if r is not None)
+        if rects != self.regions:
+            self.regions = rects
+            self.app.set_input(rects)
+
+    def do_measure(self, orientation, for_size):
+        if orientation == H:
+            w = self.app.cfg.width + self.app.cfg.margin + PAD
+            return (w, w, -1, -1)
+        return (0, 0, -1, -1)
+
+    def do_size_allocate(self, width, height, baseline):
+        self.height = height
+        self.layout()
+        cw, x0 = self.app.cfg.width, self.app.x0
+        for it in self.items():
+            show = it.o > 0.004 or it.to > 0
+            if it.w.get_child_visible() != show:
+                it.w.set_child_visible(show)
+            if not show:
+                continue
+            x, y, h, s = it.p
+            it.w.measure(V, cw)
+            tr = Gsk.Transform.new().translate(Graphene.Point().init(x0 + x + cw * (1 - s) / 2, y))
+            if s != 1.0:
+                tr = tr.scale(s, s)
+            it.w.allocate(cw, max(1, round(h)), -1, tr)
+            it.w.set_opacity(min(1.0, max(0.0, it.o)))
+        self.app.shadows.queue_draw()
+        if self.busy():
+            self.run()
+
+    def items(self):
+        return [self.header, self.empty] + self.gone + self.cards
+
+    def busy(self):
+        return any(it.delay > 0 or it.o != it.to or it.p != it.t or it.glow != it.glow_to
+                   for it in self.items() if not it.held)
+
+    # ---- motion
+
+    def run(self):
+        if not self.tick:
+            self.last = None
+            self.tick = self.add_tick_callback(self.on_tick)
+        self.app.show_window()
+
+    def on_tick(self, _widget, clock):
+        now = clock.get_frame_time() / 1e6
+        dt = 1 / 60 if self.last is None else min(0.05, max(0.0, now - self.last))
+        self.last = now
+        cfg = self.app.cfg
+        k = 230.0 * cfg.speed * cfg.speed
+        c = 2.0 * (1.0 - cfg.bounce) * math.sqrt(k)
+        ko = 13.0 * cfg.speed
+        steps = max(1, math.ceil(dt / 0.008))
+        busy = False
+        for it in self.items():
+            moving = False
+            for _ in range(steps):
+                moving = it.step(dt / steps, k, c, ko)
+            busy = busy or moving
+        for it in [g for g in self.gone if g.delay <= 0 and g.o < 0.02]:
+            self.gone.remove(it)
+            it.w.drop()
+            busy = True
+        self.queue_allocate()
+        self.app.shadows.queue_draw()
+        if busy or self.gone:
+            return True
+        self.tick = 0
+        self.app.settled()
+        return False
+
+    def set_open(self, on):
+        if on == self.open:
+            return
+        self.open = on
+        self.expanded = False
+        self.scroll = 0.0
+        # one after another
+        for i, it in enumerate(reversed(self.cards)):
+            if not (it.n.popup and it.o > 0.5):
+                it.delay = min(i, 8) * (0.028 if on else 0.012) / self.app.cfg.speed
+        self.changed()
+
+    def set_expanded(self, on):
+        self.expanded = on
+        self.scroll = 0.0
+        self.changed()
+
+    def on_scroll(self, _c, _dx, dy):
+        if not (self.open and self.max_scroll > 0):
+            return False
+        self.scroll = min(self.max_scroll, max(0.0, self.scroll + dy * 70))
+        self.changed()
+        return True
+
+    def set_hover(self, on, x=0, y=0):
+        was, self.hover = self.hover, on
+        under = self.card_at(x, y)[0] if on else None
+        if under is not self.under:
+            self.under = under
+            self.queue_allocate()
+            self.run()
+        if was and not on:
+            self.app.pointer_left()
+
+    # ---- the pointer
+
+    def card_at(self, x, y):
+        """(the card under the pointer, whether it is on something of its
+        own to click: a button, or the title of the centre)."""
+        w = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        button = False
+        while w is not None and w is not self:
+            if isinstance(w, Gtk.Button) or w is self.header.w or w is self.empty.w:
+                button = True
+            for it in self.cards:
+                if it.w is w:
+                    return it, button
+            w = w.get_parent()
+        return None, button
+
+    def drag_begin(self, gesture, x, y):
+        hit, button = self.card_at(x, y)
+        if button:
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+            self.drag = None
+            return
+        self.drag = [hit, gesture.get_current_button(), [(time.monotonic(), 0.0)], False]
+
+    def drag_update(self, gesture, dx, _dy):
+        if not self.drag or self.drag[0] is None or self.drag[1] != 1:
+            return
+        item, _button, samples, dragging = self.drag
+        if not dragging:
+            if abs(dx) < 8:
+                return
+            self.drag[3] = True
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        samples.append((time.monotonic(), dx))
+        del samples[:-4]
+        side, width = self.app.side, self.app.cfg.width
+        out = dx * side                 # how far towards the edge of the screen
+        x = out if out > 0 else out * 0.22
+        item.held = True
+        item.p[0] = item.t[0] = x * side
+        item.v[0] = 0.0
+        item.o = item.to = 1.0 - 0.65 * min(1.0, max(0.0, out) / width)
+        self.queue_allocate()
+
+    def drag_end(self, _gesture, dx, dy):
+        if not self.drag:
+            return
+        item, button, samples, dragging = self.drag
+        self.drag = None
+        if item is None:
+            if self.open and abs(dx) < 8 and abs(dy) < 8:
+                self.app.set_open(False)
+            return
+        if not dragging:
+            if abs(dx) < 8 and abs(dy) < 8:
+                if button == 1:
+                    self.click(item)
+                elif item.n is not None:
+                    self.app.dismiss(item.n)
+            return
+        (t0, d0), (t1, d1) = samples[0], samples[-1]
+        speed = (d1 - d0) / (t1 - t0) if t1 - t0 > 0.001 and time.monotonic() - t1 < 0.12 else 0.0
+        side = self.app.side
+        item.held = False
+        if dx * side > self.app.cfg.width * 0.33 or (speed * side > 700 and dx * side > 24):
+            self.app.dismiss(item.n, fling=speed if speed * side > 0 else 0.0)
+        else:
+            item.v[0] = speed
+            self.changed()
+
+    def click(self, item):
+        if self.open and not self.expanded and len(self.cards) > 1:
+            self.set_expanded(True)
+            return
+        n = item.n
+        if any(k == "default" for k, _ in n.actions):
+            self.app.invoke(n, "default")
+        elif self.app.window_of(n) is not None:
+            self.app.go_to(n)
+        elif not self.open:
+            self.app.dismiss(n)
+        else:
+            item.v[3] = -0.5    # nothing to do: it gives a little
+
+
+# ---------------------------------------------------------------- rivermonad
+
+class Wm:
+    """rivermonad's IPC socket: the windows there are and the focused one,
+    as they change, and actions to send. Without rivermonad it knows of no
+    window, and what depends on it does nothing."""
+
+    def __init__(self, app):
+        self.app = app
+        self.path = os.environ.get("RIVERMONAD_SOCKET") or os.path.join(
+            RUNTIME, "rivermonad-%s.sock" % os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+        self.sock = None
+        self.buffer = b""
+        self.windows = []       # {"id", "app_id", "title", "workspace", "focused", ...}
+        self.focused = None     # the one of them with the focus
+        self.output = None      # the name of the output with the focus
+        self.extra = set()      # workspaces of the window manager's own (NSP, hidden)
+        self.first = True
+        self.connect()
+
+    def connect(self):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.5)
+            s.connect(self.path)
+            s.sendall(b'"EventStream"\n')
+            s.setblocking(False)
+        except OSError:
+            # not there (yet): rivermonad restarts when the theme changes
+            GLib.timeout_add_seconds(3, self.connect)
+            return False
+        self.sock, self.buffer = s, b""
+        self.first = True       # the focus it finds is not a change of focus
+        GLib.io_add_watch(s.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.on_data)
+        return False
+
+    def on_data(self, _fd, _condition):
+        try:
+            data = self.sock.recv(1 << 16)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.sock.close()
+            self.sock = None
+            self.set_state({})
+            GLib.timeout_add_seconds(2, self.connect)
+            return False
+        *lines, self.buffer = (self.buffer + data).split(b"\n")
+        state = None
+        for line in lines:
+            try:
+                state = json.loads(line).get("State", state)
+            except (ValueError, AttributeError):
+                pass
+        if state is not None:
+            self.set_state(state)
+        return True
+
+    def set_state(self, state):
+        def places():
+            return {(w.get("app_id"), w.get("workspace")) for w in self.windows}
+        old_places = places()
+        old_focus = self.focused.get("id") if self.focused else None
+        self.windows = [w for w in state.get("windows") or [] if isinstance(w, dict)]
+        self.focused = next((w for w in self.windows if w.get("focused")), None)
+        self.extra = {w.get("name") for w in state.get("workspaces") or [] if isinstance(w, dict) and w.get("extra")}
+        output = state.get("focused_output")
+        if output and output != self.output:
+            self.output = output
+            self.app.apply_output()
+        if places() != old_places:
+            self.app.windows_changed()
+        first, self.first = self.first, False
+        if self.focused is not None and self.focused.get("id") != old_focus and not first:
+            self.app.focus_changed(self.focused)
+        self.app.wm_changed()
+
+    def request(self, what):
+        """One request and its answer (a line of JSON), or None."""
+        if self.sock is None:
+            return None
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.4)
+                s.connect(self.path)
+                s.sendall(json.dumps(what).encode() + b"\n")
+                return json.loads(s.makefile().readline())
+        except (OSError, ValueError):
+            return None
+
+    def fullscreen(self):
+        """Is the focused window full screen?"""
+        answer = self.request("Windows")
+        windows = answer.get("Windows") if isinstance(answer, dict) else None
+        return any(w.get("focused") and w.get("fullscreen") for w in windows or [] if isinstance(w, dict))
+
+    def focus(self, app_id):
+        self.request({"Action": {"FocusWindow": {"app_id": app_id}}})
+
+    @staticmethod
+    def names(n):
+        """What the windows of the application of a notification may be
+        called: its desktop file, its name, the window class of its desktop
+        file."""
+        if n.names is None:
+            names = set()
+            for s in (n.desktop, n.app):
+                s = s.strip().lower()
+                if s:
+                    names.update((s, s.replace(" ", "-"), s.replace(" ", ""), s.rsplit(".", 1)[-1]))
+            if n.desktop:
+                try:
+                    info = Gio.DesktopAppInfo.new(n.desktop + ".desktop")
+                    cls = info.get_startup_wm_class() if info is not None else None
+                    if cls:
+                        names.add(cls.lower())
+                except (TypeError, GLib.Error):
+                    pass
+            n.names = names
+        return n.names
+
+    def matches(self, n, window):
+        """Is it a window of the application of the notification? (The
+        snap of firefox is "firefox_firefox", GNOME's are "org.gnome.X".)"""
+        app_id = (window.get("app_id") or "").lower()
+        names = self.names(n)
+        return bool(app_id) and (app_id in names or app_id.rsplit(".", 1)[-1] in names
+                                 or any(part in names for part in app_id.split("_")))
+
+    def window_of(self, n):
+        return next((w for w in self.windows if self.matches(n, w)), None)
+
+
+# ---------------------------------------------------------------- the daemon
+
+class App:
+    def __init__(self):
+        self.cfg = Config()
+        self.notes = {}         # id -> Notification
+        self.next_id = 1
+        self.dnd = False
+        self.conn = None
+        self.save_timer = 0
+        self.reload_timer = 0
+        self.server = None      # the socket of the commands, once the name is ours
+        self.focus_timer = 0
+        self.hold_timer = 0
+        self.output_name = ""   # the output the windows were put on ("": the compositor's choice)
+        self.wm = None
+        self.loop = GLib.MainLoop()
+        self.display = Gdk.Display.get_default()
+
+        self.css = Gtk.CssProvider()
+        self.user_css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(self.display, self.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.StyleContext.add_provider_for_display(self.display, self.user_css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        self.deck = Deck(self)
+        self.win = Gtk.Window(decorated=False)
+        self.win.add_css_class("rivernify")
+        Layer.init_for_window(self.win)
+        Layer.set_namespace(self.win, "rivernify")
+        Layer.set_layer(self.win, Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+        self.win.set_child(self.deck)
+        self.win.connect("map", lambda *_: self.set_input(self.deck.regions, force=True))
+
+        # under it, the shadows: the same place and size, a layer below, and
+        # the pointer goes through it
+        self.shadows = Shadows(self)
+        self.under = Gtk.Window(decorated=False)
+        self.under.add_css_class("rivernify-shadow")
+        Layer.init_for_window(self.under)
+        Layer.set_namespace(self.under, "rivernify-shadow")
+        Layer.set_layer(self.under, Layer.Layer.TOP)
+        Layer.set_keyboard_mode(self.under, Layer.KeyboardMode.NONE)
+        self.under.set_child(self.shadows)
+        self.under.connect("map", lambda w: w.get_surface().set_input_region(cairo.Region()))
+
+        # under the centre: the rest of the screen, a little darker; a click
+        # on it closes the centre
+        self.scrim = Gtk.Window(decorated=False)
+        self.scrim.add_css_class("rivernify-scrim")
+        Layer.init_for_window(self.scrim)
+        Layer.set_namespace(self.scrim, "rivernify-scrim")
+        Layer.set_layer(self.scrim, Layer.Layer.TOP)
+        Layer.set_keyboard_mode(self.scrim, Layer.KeyboardMode.NONE)
+        for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(self.scrim, edge, True)
+        click = Gtk.GestureClick(button=0)
+        click.connect("released", lambda *_: self.set_open(False))
+        self.scrim.add_controller(click)
+
+        self.wm = Wm(self)
+        self.apply_config()
+        self.load_history()
+        self.watch_files()
+        GLib.timeout_add_seconds(30, self.refresh_times)
+        for sig in (2, 15):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.quit)
+        Gio.bus_own_name(Gio.BusType.SESSION, DBUS_NAME, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+                         self.on_bus, self.on_name, self.on_name_lost)
+
+    # ---- settings
+
+    def apply_config(self):
+        cfg = self.cfg
+        self.side = 1 if cfg.position == "top-right" else -1
+        # where the cards start in the window: the shadows need room on the inside
+        self.x0 = PAD if self.side > 0 else cfg.margin
+        self.css.load_from_string(cfg.css())
+        try:
+            with open(STYLE_FILE) as f:
+                self.user_css.load_from_string(f.read())
+        except OSError:
+            self.user_css.load_from_string("")
+        for w in (self.win, self.under):
+            Layer.set_anchor(w, Layer.Edge.TOP, True)
+            Layer.set_anchor(w, Layer.Edge.BOTTOM, True)
+            Layer.set_anchor(w, Layer.Edge.RIGHT, self.side > 0)
+            Layer.set_anchor(w, Layer.Edge.LEFT, self.side < 0)
+        self.shadows.queue_resize()
+        self.apply_output()
+        for it in self.deck.cards:
+            it.w.update()
+        self.deck.regions = None
+        self.deck.queue_resize()
+        self.deck.changed()
+
+    def watch_files(self):
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        # the directory, not the files: editors and `theme` replace them
+        self.monitor = Gio.File.new_for_path(CONFIG_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+        self.monitor.connect("changed", self.on_file_changed)
+
+    def on_file_changed(self, _m, file, _other, _event):
+        if file.get_basename() in ("config.json", "style.css") and not self.reload_timer:
+            self.reload_timer = GLib.timeout_add(120, self.reload)
+
+    def reload(self):
+        self.reload_timer = 0
+        self.cfg.load()
+        self.apply_config()
+        return False
+
+    # ---- windows
+
+    def show_window(self):
+        if not self.win.get_visible():
+            self.under.set_visible(True)
+            self.win.set_visible(True)
+
+    def settled(self):
+        """Nothing moves any more: without anything to show, no window."""
+        if not self.deck.open and not any(n.popup for n in self.notes.values()):
+            self.win.set_visible(False)
+            self.under.set_visible(False)
+
+    def set_input(self, rects, force=False):
+        surface = self.win.get_surface()
+        if surface is None or rects is None:
+            return
+        if rects == "all":
+            region = cairo.Region(cairo.RectangleInt(0, 0, 10000, 10000))
+        else:
+            region = cairo.Region([cairo.RectangleInt(*r) for r in rects])
+        surface.set_input_region(region)
+        if force:
+            self.win.queue_draw()
+
+    def set_open(self, on):
+        if on == self.deck.open:
+            return
+        if on:
+            for n in self.notes.values():
+                n.unseen = False
+            self.scrim.set_visible(True)
+            GLib.idle_add(lambda: self.scrim.add_css_class("on") and False)
+        else:
+            self.scrim.remove_css_class("on")
+            GLib.timeout_add(240, lambda: (self.deck.open or self.scrim.set_visible(False)) and False)
+        self.deck.set_open(on)
+        self.refresh_times()
+        self.write_status()
+
+    def refresh_times(self):
+        if self.win.get_visible():
+            for it in self.deck.cards:
+                if it.w.time_label is not None:
+                    it.w.time_label.set_label(ago(it.n.time))
+        return True
+
+    # ---- D-Bus
+
+    def on_bus(self, conn, _name):
+        self.conn = conn
+        info = Gio.DBusNodeInfo.new_for_xml(DBUS_XML).interfaces[0]
+        conn.register_object(DBUS_PATH, info, self.on_call, None, None)
+
+    def on_name(self, _conn, _name):
+        # only the one that has the name answers the commands: a second
+        # rivernify must not take the socket of the first
+        if self.server is None:
+            self.listen()
+            self.write_status()
+
+    def on_name_lost(self, _conn, _name):
+        print("rivernify: another notification daemon has the name %s (mako? swaync?): stop it first" % DBUS_NAME,
+              file=sys.stderr)
+        self.quit(code=1)
+
+    def emit(self, signal, *args):
+        if self.conn is not None:
+            sig = {"NotificationClosed": "(uu)", "ActionInvoked": "(us)", "ActivationToken": "(us)"}[signal]
+            try:
+                self.conn.emit_signal(None, DBUS_PATH, DBUS_NAME, signal, GLib.Variant(sig, args))
+            except GLib.Error:
+                pass
+
+    def on_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        if method == "Notify":
+            try:
+                nid = self.notify(params)
+            except Exception as e:  # a notification we cannot read must not stop the rest
+                print("rivernify: Notify: %r" % e, file=sys.stderr)
+                nid = 0
+            invocation.return_value(GLib.Variant("(u)", (nid,)))
+        elif method == "CloseNotification":
+            n = self.notes.get(params.unpack()[0])
+            if n is not None:
+                self.remove(n, CLOSED)
+            invocation.return_value(None)
+        elif method == "GetCapabilities":
+            invocation.return_value(GLib.Variant("(as)", (
+                ["body", "body-markup", "actions", "icon-static", "persistence"],)))
+        elif method == "GetServerInformation":
+            invocation.return_value(GLib.Variant("(ssss)", ("rivernify", "rivernify", "0.1.0", "1.2")))
+
+    def notify(self, params):
+        app, replaces, icon, summary, body, actions, _hints, timeout = params.unpack()
+        hints = params.get_child_value(6)
+
+        def hint(*names):
+            for name in names:
+                v = hints.lookup_value(name, None)
+                if v is not None:
+                    return v
+            return None
+
+        def text(*names):
+            v = hint(*names)
+            return v.get_string() if v is not None and v.is_of_type(GLib.VariantType("s")) else ""
+
+        def flag(name):
+            v = hint(name)
+            return bool(v.unpack()) if v is not None else False
+
+        tag = text("x-canonical-private-synchronous", "x-dunst-stack-tag")
+        old = self.notes.get(replaces) if replaces else None
+        if old is None and tag:
+            old = next((x for x in self.notes.values() if x.tag == tag), None)
+        if old is not None:
+            n = old
+        else:
+            # an id the application still knows (after a restart) stays its own
+            nid = replaces if replaces and replaces not in self.notes else self.next_id
+            self.next_id = max(self.next_id, nid) + 1
+            n = Notification(nid)
+        n.app, n.summary, n.body = app, summary.strip(), body
+        n.icon = icon
+        n.desktop = text("desktop-entry")
+        n.actions = [(actions[i], actions[i + 1]) for i in range(0, len(actions) - 1, 2)]
+        n.time = time.time()
+        n.timeout = timeout
+        n.tag = tag
+        v = hint("urgency")
+        n.urgency = int(v.unpack()) if v is not None and v.is_of_type(GLib.VariantType("y")) else 1
+        v = hint("value")
+        n.value = None
+        if v is not None and isinstance(v.unpack(), (int, float)):
+            n.value = float(v.unpack())
+        n.transient = flag("transient") or bool(tag)
+        n.resident = flag("resident")
+        path = text("image-path", "image_path")
+        if path:
+            n.icon = path
+        self.forget_image(n)
+        v = hint("image-data", "image_data", "icon_data")
+        if v is not None:
+            n.image = self.save_image(n.id, v)
+
+        n.names = None
+        calm = n.urgency < 2
+        quiet = self.dnd and calm
+        # from the window you are looking at: you have seen it
+        looking = (calm and self.cfg.quiet_focused and self.wm.focused is not None
+                   and self.wm.matches(n, self.wm.focused))
+        # over a full screen window: later
+        hold = (calm and not quiet and not looking and self.cfg.fullscreen == "hold"
+                and self.wm.fullscreen())
+        if (quiet or looking or hold) and n.transient:
+            if old is not None:
+                self.remove(n, EXPIRED)
+            return n.id
+        n.popup = not (quiet or looking or hold)
+        n.held = hold
+        n.unseen = not self.deck.open and not looking
+        if hold and not self.hold_timer:
+            self.hold_timer = GLib.timeout_add_seconds(2, self.release_held)
+        self.notes[n.id] = n
+        if old is None:
+            self.deck.add(n)
+        else:
+            n.item.w.update()
+            self.deck.raise_(n.item)
+        self.arm(n)
+        # the oldest ones make room
+        kept = sorted((x for x in self.notes.values()), key=lambda x: x.time)
+        for x in kept[:max(0, len(kept) - self.cfg.history)]:
+            self.remove(x, EXPIRED)
+        self.deck.changed()
+        self.changed()
+        return n.id
+
+    def save_image(self, nid, v):
+        try:
+            w, h, stride, alpha, bits, _channels = (v.get_child_value(i).unpack() for i in range(6))
+            data = v.get_child_value(6).get_data_as_bytes()
+            pix = GdkPixbuf.Pixbuf.new_from_bytes(data, GdkPixbuf.Colorspace.RGB, alpha, bits, w, h, stride)
+            if max(w, h) > 192:
+                f = 192 / max(w, h)
+                pix = pix.scale_simple(max(1, round(w * f)), max(1, round(h * f)), GdkPixbuf.InterpType.BILINEAR)
+            os.makedirs(IMAGES, exist_ok=True)
+            path = os.path.join(IMAGES, "%d-%d.png" % (nid, time.time() * 1000 % 1000000))
+            pix.savev(path, "png", [], [])
+            return path
+        except Exception as e:
+            print("rivernify: image-data: %r" % e, file=sys.stderr)
+            return ""
+
+    def forget_image(self, n):
+        if n.image.startswith(IMAGES + os.sep):
+            try:
+                os.unlink(n.image)
+            except OSError:
+                pass
+        n.image = ""
+
+    # ---- the life of a notification
+
+    def arm(self, n):
+        """Start the clock of its banner."""
+        if n.timer:
+            GLib.source_remove(n.timer)
+            n.timer = 0
+        if not n.popup:
+            return
+        cfg = self.cfg
+        ms = n.timeout
+        if ms < 0:
+            ms = 1000 * (cfg.timeout_critical if n.urgency >= 2 else cfg.timeout_low if n.urgency <= 0 else cfg.timeout)
+        if ms > 0:
+            n.timer = GLib.timeout_add(int(ms), self.expire, n)
+
+    def expire(self, n):
+        n.timer = 0
+        if self.deck.hover and not self.deck.open:
+            n.waiting = True    # the pointer is on the banners: they stay
+            return False
+        n.popup = False
+        if n.transient:
+            self.remove(n, EXPIRED)
+        else:
+            self.deck.changed()
+            self.changed()
+        return False
+
+    def pointer_left(self):
+        for n in self.notes.values():
+            if getattr(n, "waiting", False):
+                n.waiting = False
+                n.timer = GLib.timeout_add(1200, self.expire, n)
+
+    def remove(self, n, reason, fling=0.0, delay=0.0):
+        if self.notes.get(n.id) is not n:
+            return
+        del self.notes[n.id]
+        if n.timer:
+            GLib.source_remove(n.timer)
+            n.timer = 0
+        n.popup = False
+        self.forget_image(n)
+        self.deck.remove(n.item, fling, delay)
+        self.emit("NotificationClosed", n.id, reason)
+        self.changed()
+
+    # ---- with rivermonad
+
+    def window_of(self, n):
+        if self.wm is None or not self.cfg.focus_window:
+            return None
+        return self.wm.window_of(n)
+
+    def go_to(self, n):
+        """To the window of its application, and the notification is done."""
+        window = self.window_of(n)
+        if window is not None:
+            self.wm.focus(window["app_id"])
+        if not n.resident:
+            self.remove(n, DISMISSED)
+        self.set_open(False)
+
+    def workspace_of(self, n):
+        """The workspace of the window of its application, if it is one of
+        yours (not the scratchpads' nor the minimised windows')."""
+        window = self.wm.window_of(n) if self.wm is not None else None
+        name = window.get("workspace") if window is not None else None
+        return name if name and name not in self.wm.extra else None
+
+    def windows_changed(self):
+        for it in self.deck.cards:
+            it.w.mark()
+        self.write_status()
+
+    def apply_output(self):
+        """Banners and the centre on the output that has the focus (or the
+        one of config.json)."""
+        want = self.cfg.output
+        name = (self.wm.output if self.wm is not None else None) if want == "focused" else want
+        if name == self.output_name or (name is None and want == "focused"):
+            return
+        monitors = self.display.get_monitors()
+        monitor = next((m for m in (monitors.get_item(i) for i in range(monitors.get_n_items()))
+                        if m.get_connector() == name), None) if name else None
+        if name and monitor is None:
+            return
+        self.output_name = name
+        for w in (self.under, self.win, self.scrim):
+            Layer.set_monitor(w, monitor)
+
+    def focus_changed(self, window):
+        """A window got the focus. If it keeps it a moment (the pointer may
+        only be crossing it), the notifications of its application are done."""
+        if self.focus_timer:
+            GLib.source_remove(self.focus_timer)
+        self.focus_timer = GLib.timeout_add(900, self.focus_settled, window.get("id"))
+
+    def focus_settled(self, window_id):
+        self.focus_timer = 0
+        window = self.wm.focused
+        how = self.cfg.on_focus
+        if window is None or window.get("id") != window_id or how == "none":
+            return False
+        for n in [n for n in self.notes.values() if n.urgency < 2 and self.wm.matches(n, window)]:
+            if how == "dismiss" and not n.resident:
+                self.remove(n, DISMISSED)
+            else:
+                n.unseen = False
+        self.changed()
+        return False
+
+    def wm_changed(self):
+        if self.hold_timer:
+            self.release_held()
+
+    def release_held(self):
+        """The banners that waited for a full screen window, once it ended."""
+        held = [n for n in self.notes.values() if n.held]
+        if held and self.wm.fullscreen():
+            return True
+        if self.hold_timer:
+            GLib.source_remove(self.hold_timer)
+            self.hold_timer = 0
+        for n in held:
+            n.held = False
+            if not self.dnd and not self.deck.open:
+                n.popup = True
+                self.arm(n)
+        if held:
+            self.deck.changed()
+            self.changed()
+        return False
+
+    def dismiss(self, n, fling=0.0):
+        self.remove(n, DISMISSED, fling)
+
+    def invoke(self, n, key):
+        if self.notes.get(n.id) is not n:
+            return
+        try:
+            token = self.display.get_app_launch_context().get_startup_notify_id(None, [])
+            if token:
+                self.emit("ActivationToken", n.id, token)
+        except Exception:
+            pass
+        self.emit("ActionInvoked", n.id, key)
+        if key == "default":
+            window = self.window_of(n)
+            if window is not None:
+                self.wm.focus(window["app_id"])
+        if not n.resident:
+            self.remove(n, DISMISSED)
+        self.set_open(False)
+
+    def clear(self):
+        newest = sorted(self.notes.values(), key=lambda x: -x.time)
+        for i, n in enumerate(newest):
+            self.remove(n, DISMISSED, delay=min(i, 10) * 0.035)
+
+    def set_dnd(self, on):
+        self.dnd = bool(on)
+        if self.dnd:
+            for n in list(self.notes.values()):
+                if n.popup and n.urgency < 2:
+                    n.popup = False
+                    if n.transient:
+                        self.remove(n, EXPIRED)
+        self.deck.changed()
+        self.changed()
+
+    # ---- what is kept
+
+    def changed(self):
+        self.write_status()
+        if not self.save_timer:
+            self.save_timer = GLib.timeout_add(800, self.save)
+
+    def status(self):
+        notes = [n for n in self.notes.values() if not n.transient]
+        places = {}
+        for n in notes:
+            name = self.workspace_of(n)
+            if name:
+                places[name] = places.get(name, 0) + 1
+        return json.dumps({"dnd": self.dnd, "count": len(notes), "unseen": sum(1 for n in notes if n.unseen),
+                           "open": self.deck.open, "wm": self.wm.sock is not None, "workspaces": places})
+
+    def write_status(self):
+        if self.server is None:
+            return
+        try:
+            with open(STATUS + ".tmp", "w") as f:
+                f.write(self.status())
+            os.replace(STATUS + ".tmp", STATUS)
+        except OSError:
+            pass
+
+    def save(self):
+        self.save_timer = 0
+        notes = sorted((n for n in self.notes.values() if not n.transient), key=lambda n: n.time)
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(HISTORY_FILE + ".tmp", "w") as f:
+                json.dump({"dnd": self.dnd, "next_id": self.next_id, "notifications": [n.to_json() for n in notes]}, f)
+            os.replace(HISTORY_FILE + ".tmp", HISTORY_FILE)
+        except OSError as e:
+            print("rivernify: %s: %s" % (HISTORY_FILE, e), file=sys.stderr)
+        return False
+
+    def load_history(self):
+        try:
+            with open(HISTORY_FILE) as f:
+                data = json.load(f)
+            self.dnd = bool(data.get("dnd", False))
+            self.next_id = max(1, int(data.get("next_id", 1)))
+            for d in data.get("notifications", [])[-self.cfg.history:]:
+                n = Notification.from_json(d)
+                self.notes[n.id] = n
+                self.next_id = max(self.next_id, n.id + 1)
+                self.deck.add(n).w.remove_css_class("fresh")
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print("rivernify: %s: %s" % (HISTORY_FILE, e), file=sys.stderr)
+        # pictures nobody points at any more
+        used = {n.image for n in self.notes.values()}
+        try:
+            for name in os.listdir(IMAGES):
+                if os.path.join(IMAGES, name) not in used:
+                    os.unlink(os.path.join(IMAGES, name))
+        except OSError:
+            pass
+        self.deck.refresh_header()
+        self.write_status()
+
+    # ---- commands
+
+    def listen(self):
+        try:
+            os.unlink(SOCKET)
+        except OSError:
+            pass
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(SOCKET)
+        self.server.listen(8)
+        GLib.io_add_watch(self.server.fileno(), GLib.IO_IN, self.on_client)
+
+    def on_client(self, *_):
+        try:
+            c, _addr = self.server.accept()
+        except OSError:
+            return True
+        with c:
+            try:
+                c.settimeout(0.5)
+                words = c.makefile().readline().split()
+                answer = self.command(words) if words else ""
+                c.sendall((answer + "\n").encode())
+            except Exception as e:
+                print("rivernify: command: %r" % e, file=sys.stderr)
+        return True
+
+    def command(self, words):
+        cmd, args = words[0], words[1:]
+        if cmd == "toggle":
+            self.set_open(not self.deck.open)
+        elif cmd == "open":
+            self.set_open(True)
+        elif cmd == "close":
+            self.set_open(False)
+        elif cmd == "expand":
+            self.set_open(True)
+            self.deck.set_expanded(True)
+        elif cmd == "clear":
+            self.clear()
+        elif cmd == "dnd":
+            how = args[0] if args else "toggle"
+            if how not in ("on", "off", "toggle"):
+                return "rivernify: dnd on, off or toggle"
+            self.set_dnd(not self.dnd if how == "toggle" else how == "on")
+            return "on" if self.dnd else "off"
+        elif cmd == "status":
+            return self.status()
+        elif cmd == "test":
+            self.test()
+        elif cmd == "reload":
+            self.reload()
+        elif cmd == "quit":
+            GLib.idle_add(self.quit)
+        return ""
+
+    def test(self):
+        samples = [
+            ("Calendar", "x-office-calendar", "Stand-up in 10 minutes", "Room 2 · with <b>Ana</b> and <b>Luis</b>",
+             ["default", "Open", "snooze", "Snooze"], {}),
+            ("Downloads", "folder-download", "archlinux-2026.12.01.iso", "742 MB of 1.2 GB",
+             [], {"value": GLib.Variant("i", 62)}),
+            ("Messages", "mail-unread", "Marta", "Are we still on for tonight? I can book the table for nine "
+             "if that works for everybody, tell me before six.", ["default", "Open", "reply", "Reply"], {}),
+            ("Battery", "battery-caution", "Battery low", "8% left: plug it in",
+             [], {"urgency": GLib.Variant("y", 2)}),
+        ]
+        for i, (app, icon, summary, body, actions, hints) in enumerate(samples):
+            v = GLib.Variant("(susssasa{sv}i)", (app, 0, icon, summary, body, actions, hints, -1))
+            GLib.timeout_add(350 * i, lambda v=v: self.notify(v) and False)
+
+    def quit(self, code=0):
+        if self.save_timer:
+            GLib.source_remove(self.save_timer)
+        self.save()
+        for path in (SOCKET, STATUS) if self.server is not None else ():
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        self.code = code
+        self.loop.quit()
+        return False
+
+    def run(self):
+        self.code = 0
+        self.loop.run()
+        return self.code
+
+
+def main():
+    if client(["status"]):
+        sys.exit("rivernify: it is already running")
+    Gtk.init()
+    if Gdk.Display.get_default() is None:
+        sys.exit("rivernify: no display")
+    if not Layer.is_supported():
+        sys.exit("rivernify: the compositor does not support wlr-layer-shell")
+    sys.exit(App().run())
+
+
+if __name__ == "__main__":
+    main()
